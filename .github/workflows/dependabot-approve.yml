@@ -1,11 +1,11 @@
 name: Dependabot auto-approve
 
-# pull_request_target: Dependabot's pull requests get a read-only token under
-# pull_request, so only this event can approve them. The job never checks out or
-# runs the pull request's code; it only approves Dependabot's own pull requests.
-# Merging stays with branch protection (required CI and reviews).
+# Dependabot's pull requests get a read-only token unless the job asks for more,
+# so the job requests pull-requests: write. It checks out nothing and only
+# approves Dependabot's own pull requests. Merging stays with branch protection
+# (required CI and reviews).
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] - never checks out PR code, only approves Dependabot's
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions: {}
