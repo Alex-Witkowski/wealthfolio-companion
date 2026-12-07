@@ -132,7 +132,9 @@ The service reads your Scalable portfolio using **Scalable's official command-li
 **Configure** under *Broker → Scalable Capital*:
 
 - **Portfolio ID:** required only if you have multiple Scalable portfolios; use the `portfolioId` in the portfolio page URL. Leave blank if you have one.
-- **Accounts:** a Scalable cash account and securities account in Wealthfolio.
+- **Accounts:** a Scalable cash account and securities account in Wealthfolio; optionally, a **Tagesgeld account** as well.
+
+**Tagesgeld:** If you select a separate Wealthfolio account for the Tagesgeld (Scalable's overnight savings account) in broker settings, the service also reads its transactions and balance. Interest and deposits or withdrawals from outside are booked to that account. A transfer between the cash account and the Tagesgeld (Scalable lists it on both as *Internal Transfer*) is booked once as a transfer between those accounts. A transfer booked as a withdrawal or deposit before the Tagesgeld account was selected keeps that booking; its Tagesgeld side is then booked as a deposit or withdrawal of its own, so no money is counted twice. On the first sync, Tagesgeld transactions are fetched from the configured start date. Without a Tagesgeld at Scalable, leave the field empty.
 
 **Login:** The page shows a link and code. Open the link, sign in to Scalable, approve the code, then click *I have confirmed*. The session refreshes on each sync and is stored encrypted in the service vault. If Scalable requires a new login, the scheduled sync sends the link and code via ntfy and waits ten minutes for approval.
 
@@ -146,6 +148,8 @@ The service reads your Scalable portfolio using **Scalable's official command-li
 | Tax (e.g. advance lump-sum tax) / tax refund | Tax (`TAX`) / tax refund (`CREDIT/TAX_REFUND`) |
 | Fee (e.g. PRIME+) | Fee (`FEE`) |
 | Deposit / withdrawal | Deposit (`DEPOSIT`) / withdrawal (`WITHDRAWAL`) or transfer to your own account if a rule matches |
+| Tagesgeld: interest, deposit, withdrawal | Interest / deposit / withdrawal in the Tagesgeld account (only with a Tagesgeld account selected) |
+| Transfer between cash account and Tagesgeld | One transfer pair (`TRANSFER_OUT` / `TRANSFER_IN`) between the two accounts |
 | Portfolio transfer (securities removed and re-added; cash marked `SWITCH-`) | **Not booked**; the entries cancel each other out |
 | Fund exchange (securities and `SWAP_OUT` credit on the same day) | Sale at the credited amount |
 | Certificate repayment/knock-out (position removed at zero and distribution on the same day) | Sale at the paid-out amount |

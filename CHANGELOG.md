@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Scalable Capital: the Tagesgeld in a Wealthfolio account of its own.** With an account chosen for it in the Scalable settings (*Tagesgeld account*, like the FinTS banks'), every fetch also reads Scalable's overnight savings account through the official CLI (`sc overnight`): interest and deposits or withdrawals from outside are booked there, its balance is checked against that account, and a transfer between the cash account and the Tagesgeld is booked once, as a transfer pair between the two accounts. Transfers booked as a withdrawal or deposit before keep that booking; their Tagesgeld side is booked on its own. Without a Tagesgeld at Scalable leave the field empty - the fetch says so otherwise.
+
 ## 0.1.0b18
 
 - **"Fetch all" fetches every broker that has saved credentials.** "Fetch automatically" only concerns the schedule; a broker with it switched off was skipped by the button, which ended in "No broker to fetch".

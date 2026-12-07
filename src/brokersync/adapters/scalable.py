@@ -37,6 +37,14 @@ the same API):
 Every run reads the whole list (``full_history``): it is a few paged queries.
 Only the details, one query each, are fetched just for transactions the sync
 doesn't have yet.
+
+**Tagesgeld** (``savings_label``, Scalable's overnight savings account): with a
+Wealthfolio account assigned to it, ``sc overnight transactions`` (its whole
+history) is booked there - ``account = SAVINGS``, ids ``sav-<Scalable id>`` -
+and ``sc overnight`` gives its balance. A transfer between the cash account and
+the Tagesgeld is listed on both (``CASH_TRANSFER_OUT`` / ``CASH_TRANSFER_IN``,
+same amount, same moment): it is booked once, as a transfer pair from the cash
+side (``own_transfers``, ``link_own_transfers``).
 """
 
 from __future__ import annotations
@@ -56,11 +64,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
 
 from .. import sandbox
-from ..model import CashBalance, Kind, Position, Transaction
+from ..model import SAVINGS, CashBalance, Kind, Position, Transaction
 from .base import AdapterError, AuthRequired, BrokerAdapter, Challenge, CredentialField, RateLimited, rate_limited
 
 log = logging.getLogger(__name__)
@@ -88,6 +96,11 @@ DETAIL_PAUSE = 1.0
 RATE_LIMIT_WAITS = (30, 60, 120)
 RETRY_AFTER = re.compile(r"retry after (\d+)s")
 NETTING_WINDOW = timedelta(days=7)
+# A transfer between the cash account and the Tagesgeld: its two sides at most this far apart (the same moment so
+# far).
+OWN_TRANSFER_WINDOW = timedelta(days=3)
+# Ids of the Tagesgeld's bookings: Scalable's id behind it - never change it, the sync state keys on it.
+SAVINGS_PREFIX = "sav-"
 RELOGIN_CODES = {"no_session", "refresh_relogin_required"}
 
 CASH_KINDS = {
@@ -278,14 +291,15 @@ def _pair_switch_cash(items: list[dict], done: set[str]) -> None:
             done.update((dep["id"], match["id"]))
 
 
-def _nearest(item: dict, candidates: list[dict], done: set[str], same) -> dict | None:
-    """The candidate not yet paired that ``same`` accepts, nearest in time to ``item`` within NETTING_WINDOW."""
+def _nearest(item: dict, candidates: list[dict], done: set[str], same,
+             window: timedelta = NETTING_WINDOW) -> dict | None:
+    """The candidate not yet paired that ``same`` accepts, nearest in time to ``item`` within ``window``."""
     best = None
     for c in candidates:
         if c["id"] in done or not same(c):
             continue
         gap = abs(_at(c["last_event_datetime"]) - _at(item["last_event_datetime"]))
-        if gap <= NETTING_WINDOW and (best is None or gap < best[0]):
+        if gap <= window and (best is None or gap < best[0]):
             best = (gap, c)
     return best[1] if best else None
 
@@ -376,6 +390,66 @@ def to_transactions(items: list[dict], details: dict[str, dict]) -> list[Transac
             sub = item.get("non_trade_security_transaction_type") if typ == "NON_TRADE_SECURITY_TRANSACTION" else None
             out.append(_unknown(item, when, sub or typ or item.get("summary_type") or "UNKNOWN"))
     return sorted(out, key=lambda t: t.datetime)
+
+
+# ── Tagesgeld (overnight savings account) ──────────────────────────────────
+def savings_transactions(items: list[dict]) -> list[Transaction]:
+    """``sc overnight transactions`` → bookings of the savings account (``account = SAVINGS``, ids ``sav-…``),
+    oldest first: only FILLED/SETTLED ones with a time, mapped like the cash account's (``_cash``); a cancellation
+    and every type it doesn't know are ``UNKNOWN``."""
+    out = []
+    for raw in items:
+        when = _when(raw.get("last_event_datetime"))
+        if raw.get("status") not in ("FILLED", "SETTLED") or when is None:
+            continue
+        item = {**raw, "id": f"{SAVINGS_PREFIX}{raw['id']}"}
+        typ = item.get("cash_transaction_type") or item.get("type") or "CASH_TRANSACTION"
+        if item.get("is_cancellation"):
+            tx = _unknown(item, when, f"{typ}_CANCELLATION", "Storno - die stornierte Buchung bitte in Wealthfolio "
+                                                             "prüfen")
+        elif item.get("type") == "CASH_TRANSACTION":
+            tx = _cash(item, None, when)
+        else:
+            tx = _unknown(item, when, typ)
+        out.append(replace(tx, account=SAVINGS))
+    return sorted(out, key=lambda t: t.datetime)
+
+
+def own_transfers(broker_items: list[dict], savings_items: list[dict]) -> dict[str, str]:
+    """Transfers between the cash account and the Tagesgeld ("Internal Transfer"): Scalable lists each on both, a
+    ``CASH_TRANSFER_OUT`` on one and a ``CASH_TRANSFER_IN`` on the other, same currency and amount, within
+    ``OWN_TRANSFER_WINDOW`` (the same moment so far). Cash account id → its savings side's id (``sav-…``); each
+    side is used once, the nearest in time wins."""
+    def transfers(items: list[dict], typ: str) -> list[dict]:
+        return [i for i in items if i.get("cash_transaction_type") == typ and i.get("status") in ("FILLED", "SETTLED")
+                and not i.get("is_cancellation") and _when(i.get("last_event_datetime"))]
+
+    pairs: dict[str, str] = {}
+    for out_type, in_type in (("CASH_TRANSFER_OUT", "CASH_TRANSFER_IN"), ("CASH_TRANSFER_IN", "CASH_TRANSFER_OUT")):
+        candidates = transfers(savings_items, in_type)
+        used: set[str] = set()
+        for b in sorted(transfers(broker_items, out_type), key=lambda i: _at(i["last_event_datetime"])):
+            amount, ccy = abs(_dec(b.get("amount")) or Decimal(0)), b.get("currency") or "EUR"
+            match = _nearest(b, candidates, used, lambda s, amount=amount, ccy=ccy: (s.get("currency") or "EUR") == ccy
+                             and abs(_dec(s.get("amount")) or Decimal(0)) == amount, OWN_TRANSFER_WINDOW)
+            if match:
+                used.add(match["id"])
+                pairs[b["id"]] = f"{SAVINGS_PREFIX}{match['id']}"
+    return pairs
+
+
+def link_own_transfers(cash: list[Transaction], savings: list[Transaction], pairs: dict[str, str],
+                       known: set[str]) -> list[Transaction]:
+    """Both sides of a transfer this run books (``own_transfers``): the cash side becomes an own transfer - one
+    TRANSFER_OUT/IN pair between the two accounts -, the savings side names it in ``pair`` and isn't booked on its
+    own. A side the sync booked before (``known``: e.g. a transfer booked as a withdrawal before the Tagesgeld was
+    read) leaves the other one a plain deposit/withdrawal, so the money is never counted twice."""
+    cash_ids, savings_ids = {t.id for t in cash}, {t.id for t in savings}
+    linked = {c: s for c, s in pairs.items()
+              if c in cash_ids and s in savings_ids and not {c, s} & known}
+    by_savings = {s: c for c, s in linked.items()}
+    return ([replace(t, own_transfer=True) if t.id in linked else t for t in cash]
+            + [replace(t, pair=by_savings[t.id]) if t.id in by_savings else t for t in savings])
 
 
 # ── the CLI ─────────────────────────────────────────────────────────────────
@@ -515,6 +589,7 @@ class _Replay:
     def __init__(self, recording: dict):
         self.recording = recording
         self.pages = list(recording.get("transactions", []))
+        self.savings_pages = list(recording.get("overnight_transactions", []))
 
     def run(self, *args: str) -> dict:
         if args[:2] == ("broker", "transactions"):
@@ -525,6 +600,10 @@ class _Replay:
             return self.recording.get("holdings", {"items": []})
         if args[:2] == ("broker", "cash-breakdown"):
             return self.recording.get("cash", {})
+        if args[:2] == ("overnight", "transactions"):
+            return self.savings_pages.pop(0) if self.savings_pages else {"items": [], "cursor": None}
+        if args[0] == "overnight":
+            return self.recording.get("overnight", {})
         if args[0] == "whoami":
             return {}
         raise AdapterError(f"not recorded: {args}")
@@ -546,6 +625,8 @@ class ScalableAdapter(BrokerAdapter):
     ]
     reports_positions = True
     full_history = True
+    # Scalable's Tagesgeld (``sc overnight``), booked into its own Wealthfolio account when the user assigns one.
+    savings_label = "Tagesgeld"
 
     # Replaced in tests.
     cli_factory: Callable[[dict[str, str]], ScCli] | None = None
@@ -648,19 +729,23 @@ class ScalableAdapter(BrokerAdapter):
         return adapter
 
     # ── data ────────────────────────────────────────────────────────────────
-    def get_transactions(self, since: datetime | None) -> list[Transaction]:
+    def _pages(self, *base: str) -> list[dict]:
+        """Every item of a paged ``sc`` list command."""
         items: list[dict] = []
         cursor = None
-        base = ["broker", "transactions", *self._portfolio(), "--page-size", str(PAGE_SIZE),
-                "--include-reinvestment-subtypes"]
-        if since:
-            base += ["--from-time", since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")]
         while True:
             page = self._run(*base, *(["--cursor", cursor] if cursor else []))
             items.extend(page.get("items") or [])
             cursor = page.get("cursor")
             if not cursor or not page.get("items"):
-                break
+                return items
+
+    def get_transactions(self, since: datetime | None) -> list[Transaction]:
+        base = ["broker", "transactions", *self._portfolio(), "--page-size", str(PAGE_SIZE),
+                "--include-reinvestment-subtypes"]
+        if since:
+            base += ["--from-time", since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")]
+        items = self._pages(*base)
         log.info("scalable: %d transactions from sc (%s)", len(items), summary(items))
         if items and not any(_when(i.get("last_event_datetime")) for i in items):
             log.warning("scalable: transactions without a usable date, first one: %s", json.dumps(shape(items[0])))
@@ -685,7 +770,31 @@ class ScalableAdapter(BrokerAdapter):
         missing = {i["id"] for i in wanted if i["id"] not in details}
         txs = [replace(t, label=f"{t.label} (Details folgen beim nächsten Abruf)") if t.id in missing
                and t.kind in (Kind.BUY, Kind.SELL) else t for t in txs]
-        return [t for t in txs if since is None or t.datetime >= since]
+        txs = [t for t in txs if since is None or t.datetime >= since]
+        if not self.with_savings:
+            return txs
+        savings_items = self._savings_items()
+        savings = [t for t in savings_transactions(savings_items)
+                   if self.savings_since is None or t.datetime >= self.savings_since]
+        return link_own_transfers(txs, savings, own_transfers(items, savings_items), self.known_ids)
+
+    def _savings(self, read: Callable[..., Any], *args: str) -> Any:
+        """``read`` (``_run`` / ``_pages``) of an ``sc overnight`` command: an error other than a login or the rate
+        limit names the Tagesgeld - most likely there is none at Scalable."""
+        try:
+            return read(*args)
+        except RateLimited:
+            raise
+        except AdapterError as e:
+            raise AdapterError(f"Scalable-Tagesgeld nicht lesbar: {e} - ohne Tagesgeld bei Scalable in den "
+                               "Broker-Einstellungen kein Tagesgeld-Konto wählen.") from e
+
+    def _savings_items(self) -> list[dict]:
+        """The whole history of the Tagesgeld (``sc overnight transactions``): a few pages, and the pairing with
+        the cash account's transfers needs both sides."""
+        items = self._savings(self._pages, "overnight", "transactions", "--page-size", str(PAGE_SIZE))
+        log.info("scalable: %d Tagesgeld transactions from sc (%s)", len(items), summary(items))
+        return items
 
     def get_positions(self) -> list[Position]:
         data = self._run("broker", "holdings", *self._portfolio())
@@ -703,4 +812,12 @@ class ScalableAdapter(BrokerAdapter):
         if amount is None:
             log.warning("scalable: no cash_balance in sc broker cash-breakdown: %s", json.dumps(shape(data)))
             raise AdapterError("Scalable hat keinen Kontostand geliefert.")
-        return [CashBalance("EUR", amount)]
+        out = [CashBalance("EUR", amount)]
+        if self.with_savings:
+            data = self._savings(self._run, "overnight")
+            balance = _dec(data.get("balance"))
+            if balance is None:
+                log.warning("scalable: no balance in sc overnight: %s", json.dumps(shape(data)))
+            else:
+                out.append(CashBalance("EUR", balance, SAVINGS))
+        return out
