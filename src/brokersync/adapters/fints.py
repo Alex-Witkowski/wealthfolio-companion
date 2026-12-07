@@ -45,6 +45,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
@@ -242,10 +243,18 @@ class FintsAdapter(BrokerAdapter):
 
     def _fail(self, e: Exception):
         name = type(e).__name__
-        if name == "FinTSClientPINError":
+        # python-fints neither reports nor logs the bank's answer to the start of a dialog, and it stops at a
+        # 9010 before it reads a rejected PIN behind it: the client keeps that answer (_client_class).
+        answer = list(getattr(self._client, "bank_responses", None) or []) if name.startswith("FinTS") else []
+        if answer:
+            log.warning("%s (FinTS): Antwort der Bank: %s", self.label, "; ".join(f"{c} {t}" for c, t in answer))
+        codes = {code for code, _ in answer}
+        if name == "FinTSClientPINError" or codes & PIN_REJECTED:
             self.session["pin_rejected"] = True
-            raise AdapterError(f"{_cap(self.bank)} hat Anmeldename oder PIN abgelehnt.") from e
-        if name == "FinTSClientTemporaryAuthError":
+            said = "; ".join(dict.fromkeys(f"{c} {t}" for c, t in answer if c in PIN_REJECTED))
+            said = f" ({said})" if said else ""
+            raise AdapterError(f"{_cap(self.bank)} hat Anmeldename oder PIN abgelehnt{said}.") from e
+        if name == "FinTSClientTemporaryAuthError" or ACCESS_LOCKED in codes:
             self.session["pin_rejected"] = True
             raise AdapterError(f"Der {self.label}-Zugang ist vorübergehend gesperrt. Bitte im {self.banking} "
                                "entsperren.") from e
@@ -255,7 +264,7 @@ class FintsAdapter(BrokerAdapter):
             # No answer (network, timeout): said in German, the technical text after it (UX-04).
             raise AdapterError(f"{_cap(self.bank)} antwortet nicht (Netzwerk oder Zeitüberschreitung) - bitte später "
                                f"erneut versuchen. ({name}: {e})") from e
-        bank_says = _bank_messages(str(e))
+        bank_says = _bank_messages(str(e)) or _said(answer)
         if bank_says:
             raise AdapterError(f"{self.label} (FinTS): {_cap(self.bank)} meldet: {bank_says}") from e
         raise AdapterError(f"{self.label} (FinTS): {e}") from e
@@ -604,6 +613,18 @@ def _bank_messages(text: str) -> str:
     return "; ".join(unique)
 
 
+# The bank's signs of a rejected login, as python-fints reads them (FinTS3PinTanClient._process_response):
+# login name or PIN wrong - and the access locked.
+PIN_REJECTED = frozenset({"9340", "9910", "9930", "9931", "9942"})
+ACCESS_LOCKED = "3938"
+
+
+def _said(answer: list[tuple[str, str]]) -> str:
+    """The bank's errors (9xxx) in its answer to the last message - its warnings (3xxx) if it gave none."""
+    shown = [r for r in answer if r[0].startswith("9")] or [r for r in answer if r[0].startswith("3")]
+    return "; ".join(dict.fromkeys(f"{code} {text}" for code, text in shown))
+
+
 # Both patches below change python-fints for the whole process: two logins at once (two brokers in the web
 # UI) must not see or undo each other's (#113). Re-entrant: one adapter may hold both.
 _PATCHING = threading.RLock()
@@ -820,6 +841,22 @@ class ReplayClient:
 
 
 def _fints_client(blz, user, pin, server, product_id, data):
-    from fints.client import FinTS3PinTanClient
+    return _client_class()(blz, user, pin, server, product_id=product_id, from_data=data)
 
-    return FinTS3PinTanClient(blz, user, pin, server, product_id=product_id, from_data=data)
+
+@cache
+def _client_class():
+    """python-fints' PIN/TAN client, keeping the bank's answer to the last message: (code, text) of its
+    message and segment responses, for ``FintsAdapter._fail``."""
+    from fints.client import FinTS3PinTanClient
+    from fints.segments.dialog import HIRMG2, HIRMS2
+
+    class Client(FinTS3PinTanClient):
+        bank_responses: tuple[tuple[str, str], ...] = ()  # the answer to the last message
+
+        def process_response_message(self, dialog, message, internal_send=True):
+            segments = [*message.find_segments(HIRMG2), *message.find_segments(HIRMS2)]
+            self.bank_responses = tuple((r.code, r.text or "") for seg in segments for r in seg.responses)
+            return super().process_response_message(dialog, message, internal_send=internal_send)
+
+    return Client

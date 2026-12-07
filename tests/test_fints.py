@@ -346,3 +346,77 @@ def test_the_services_product_id_is_built_in_and_in_no_file_in_plain_sight(opts)
         if path.is_file() and not {".git", ".venv", "__pycache__"} & set(path.parts) and path.stat().st_size < 5e6:
             text = path.read_bytes().decode("utf-8", "ignore")
             assert not [f for f in forms if f in text], path
+
+
+# ── the bank's answer to a dialog's start ──────────────────────────────────
+class _Message:
+    """A bank's answer with only message (HIRMG) and segment (HIRMS) responses - no parameters."""
+
+    def __init__(self, message_responses, segment_responses):
+        from types import SimpleNamespace
+
+        def responses(pairs):
+            return [SimpleNamespace(code=c, text=t, parameters=None, reference_element=None) for c, t in pairs]
+
+        self.message, self.segments = responses(message_responses), responses(segment_responses)
+
+    def find_segment_first(self, *args, **kwargs):
+        return None
+
+    def find_segments(self, query=None, *args, **kwargs):
+        from types import SimpleNamespace
+
+        from fints.segments.dialog import HIRMG2, HIRMS2
+
+        found = {HIRMG2: self.message, HIRMS2: self.segments}.get(query)
+        return iter([SimpleNamespace(responses=found)] if found else [])
+
+
+def _opening(answer: _Message):
+    """The real python-fints client, whose first dialog (the PIN/TAN method sync) gets ``answer``."""
+    from types import SimpleNamespace
+
+    class Opening(fints_mod._client_class()):
+        def fetch_tan_mechanisms(self):
+            self.process_response_message(SimpleNamespace(open=False), answer, internal_send=True)
+
+    return lambda blz, user, pin, server, product_id, data: Opening(blz, user, pin, server, product_id=product_id)
+
+
+def test_a_pin_rejected_behind_a_9010_stops_the_logins(monkeypatch, caplog):
+    """python-fints stops at the 9010 and says "could not fetch BPD" - the 9931 behind it is the reason,
+    and another try with the same PIN would bring the lock-out closer."""
+    import logging
+
+    answer = _Message([("9050", "Die Nachricht enthält Fehler."), ("9010", "Verarbeitung nicht möglich.")],
+                      [("9931", "Anmeldename oder PIN ist falsch.")])
+    monkeypatch.setattr(FintsAdapter, "client_factory", staticmethod(_opening(answer)))
+    a = ExampleBank(PROFILES[ExampleBank])
+    caplog.set_level(logging.WARNING, logger="brokersync.adapters.fints")
+    with pytest.raises(AdapterError, match="Anmeldename oder PIN abgelehnt .9931 Anmeldename oder PIN ist falsch"):
+        a.login()
+    assert a.session["pin_rejected"] is True
+    assert "Antwort der Bank: 9050 Die Nachricht enthält Fehler.; 9010 Verarbeitung nicht möglich.; 9931" in caplog.text
+    with pytest.raises(AdapterError, match="nicht noch einmal"):
+        ExampleBank(PROFILES[ExampleBank], a.session).login()
+
+
+def test_a_dialog_that_cant_start_shows_what_the_bank_said(monkeypatch):
+    answer = _Message([("9010", "Verarbeitung nicht möglich."), ("9800", "Dialog abgebrochen.")],
+                      [("3920", "Zugelassene Verfahren"), ("9078", "Kennung für FinTS nicht freigeschaltet.")])
+    monkeypatch.setattr(FintsAdapter, "client_factory", staticmethod(_opening(answer)))
+    a = ExampleBank(PROFILES[ExampleBank])
+    with pytest.raises(AdapterError) as e:
+        a.login()
+    assert str(e.value) == ("Beispielbank (FinTS): Die Beispielbank meldet: 9010 Verarbeitung nicht möglich.; "
+                            "9800 Dialog abgebrochen.; 9078 Kennung für FinTS nicht freigeschaltet.")
+    assert "could not fetch BPD" not in str(e.value) and not a.session.get("pin_rejected")
+
+
+def test_a_locked_access_behind_a_9010_is_reported_as_locked(monkeypatch):
+    answer = _Message([("9010", "Verarbeitung nicht möglich.")], [("3938", "Zugang vorläufig gesperrt.")])
+    monkeypatch.setattr(FintsAdapter, "client_factory", staticmethod(_opening(answer)))
+    a = ExampleBank(PROFILES[ExampleBank])
+    with pytest.raises(AdapterError, match="vorübergehend gesperrt"):
+        a.login()
+    assert a.session["pin_rejected"] is True
