@@ -420,3 +420,51 @@ def test_a_locked_access_behind_a_9010_is_reported_as_locked(monkeypatch):
     with pytest.raises(AdapterError, match="vorübergehend gesperrt"):
         a.login()
     assert a.session["pin_rejected"] is True
+
+
+class _StaleTanMethod(FakeFinTS):
+    """A session saved after a login that failed half-way: python-fints' start-up method 999, nothing allowed -
+    and its lookups fail on it the way python-fints' do (KeyError '999')."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.current, self.allowed = "999", {}
+
+    def get_current_tan_mechanism(self):
+        return self.current
+
+    def get_tan_mechanisms(self):
+        return self.allowed
+
+    def set_tan_mechanism(self, security_function):
+        self.current = security_function
+
+    def fetch_tan_mechanisms(self):
+        self.calls.append(("fetch", self.current))
+        self.current, self.allowed = "904", {"904": "PushTAN"}
+        return self.current
+
+    def is_tan_media_required(self):
+        return self.allowed[self.current] == "never"
+
+
+def test_a_tan_method_left_by_a_failed_login_is_asked_for_again(monkeypatch):
+    """The 9010 of a first login left "999" in the session; the next login failed with KeyError '999'
+    before it even reached the bank."""
+    monkeypatch.setattr(FintsAdapter, "client_factory",
+                        staticmethod(lambda *args: _StaleTanMethod(RECORDING, sca=False)))
+    a = ExampleBank(PROFILES[ExampleBank])
+    a.login()
+    assert ("fetch", None) in a._client.calls and a._client.current == "904" and "enter" in a._client.calls
+
+
+def test_a_tan_method_the_bank_allowed_is_kept(monkeypatch):
+    class Allowed(_StaleTanMethod):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.current, self.allowed = "902", {"902": "AppTAN", "904": "PushTAN"}
+
+    monkeypatch.setattr(FintsAdapter, "client_factory", staticmethod(lambda *args: Allowed(RECORDING, sca=False)))
+    a = ExampleBank(PROFILES[ExampleBank])
+    a.login()
+    assert a._client.current == "902" and not [c for c in a._client.calls if c[0] == "fetch"]

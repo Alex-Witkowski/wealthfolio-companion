@@ -180,9 +180,14 @@ class FintsAdapter(BrokerAdapter):
                                                 "gespeichert und nur für diesen Abruf verwendet."))
         self._client = self._make_client()
         try:
-            if not self._client.get_current_tan_mechanism():
+            if not self._tan_mechanism_ready():
+                # A login that failed half-way leaves python-fints' start-up method "999" (one step) in the
+                # stored session, without the methods the bank allows: python-fints would neither ask the bank
+                # again nor find it (KeyError '999') - so the bank is asked afresh.
+                self._client.set_tan_mechanism(None)
                 self._client.fetch_tan_mechanisms()
-            if self._client.is_tan_media_required() and not self._client.selected_tan_medium:
+            if self._tan_mechanism_ready() and self._client.is_tan_media_required() \
+                    and not self._client.selected_tan_medium:
                 media = self._client.get_tan_media()[1]
                 if media:
                     self._client.set_tan_medium(media[0])
@@ -194,6 +199,11 @@ class FintsAdapter(BrokerAdapter):
             self._pending = self._client.init_tan_response
             self._settle()
         self._log_capabilities()
+
+    def _tan_mechanism_ready(self) -> bool:
+        """A TAN method is selected that the bank allowed for this login."""
+        current = self._client.get_current_tan_mechanism()
+        return bool(current) and current in self._client.get_tan_mechanisms()
 
     def complete_login(self, code: str) -> None:
         if self._awaiting_pin:
@@ -783,6 +793,9 @@ class ReplayClient:
 
     def get_current_tan_mechanism(self):
         return "940"
+
+    def get_tan_mechanisms(self):
+        return {"940": None}
 
     def fetch_tan_mechanisms(self):
         return "940"

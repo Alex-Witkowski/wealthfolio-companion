@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **FinTS: a login after a failed one asks the bank for its TAN methods again.** A first login that failed half-way left python-fints' start-up method ("999") in the stored session; every later login then failed with `'999'` before it even reached the bank, until the credentials were saved anew.
 - **FinTS: the bank's own answer when a login fails.** python-fints stops at the bank's code 9010 with *could not fetch BPD* and keeps the reason to itself; the error now shows what the bank said (and the log has its whole answer). A login name or PIN the bank rejects behind that 9010 now counts as rejected - the service stops trying until the credentials are saved anew, as it does for every other PIN rejection, so scheduled runs can't lock the online banking.
 - **Scalable Capital: the Tagesgeld in a Wealthfolio account of its own.** With an account chosen for it in the Scalable settings (*Tagesgeld account*, like the FinTS banks'), every fetch also reads Scalable's overnight savings account through the official CLI (`sc overnight`): interest and deposits or withdrawals from outside are booked there, its balance is checked against that account, and a transfer between the cash account and the Tagesgeld is booked once, as a transfer pair between the two accounts. Transfers booked as a withdrawal or deposit before keep that booking; their Tagesgeld side is booked on its own. Without a Tagesgeld at Scalable leave the field empty - the fetch says so otherwise.
 
